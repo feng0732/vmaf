@@ -304,9 +304,9 @@ static FeatureVector *find_feature_vector(VmafFeatureCollector *fc,
     return feature_vector;
 }
 
-int vmaf_feature_collector_append(VmafFeatureCollector *feature_collector,
-                                  const char *feature_name, double score,
-                                  unsigned picture_index)
+static int feature_collector_append(VmafFeatureCollector *feature_collector,
+                                    const char *feature_name, double score,
+                                    unsigned picture_index, bool if_absent)
 {
     if (!feature_collector) return -EINVAL;
     if (!feature_name) return -EINVAL;
@@ -340,6 +340,12 @@ int vmaf_feature_collector_append(VmafFeatureCollector *feature_collector,
         }
         feature_collector->feature_vector[feature_collector->cnt++]
             = feature_vector;
+    }
+
+    if (if_absent && picture_index < feature_vector->capacity &&
+        feature_vector->score[picture_index].written)
+    {
+        goto unlock;
     }
 
     err = feature_vector_append(feature_vector, picture_index, score);
@@ -393,6 +399,22 @@ unlock:
     feature_collector->timer.end = clock();
     pthread_mutex_unlock(&(feature_collector->lock));
     return err;
+}
+
+int vmaf_feature_collector_append(VmafFeatureCollector *feature_collector,
+                                  const char *feature_name, double score,
+                                  unsigned picture_index)
+{
+    return feature_collector_append(feature_collector, feature_name, score,
+                                    picture_index, false);
+}
+
+int vmaf_feature_collector_append_if_absent(VmafFeatureCollector *feature_collector,
+                                            const char *feature_name, double score,
+                                            unsigned picture_index)
+{
+    return feature_collector_append(feature_collector, feature_name, score,
+                                    picture_index, true);
 }
 
 int vmaf_feature_collector_append_with_dict(VmafFeatureCollector *fc,

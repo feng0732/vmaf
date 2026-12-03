@@ -61,6 +61,7 @@ typedef struct MotionState {
     bool motion_moving_average;
     bool motion_force_zero;
     bool debug;
+    unsigned next_emit;
     VmafDictionary *feature_name_dict;
 } MotionState;
 
@@ -251,6 +252,10 @@ motion_score_pipeline_16(const uint8_t *prev_u8, ptrdiff_t prev_stride,
     return sad;
 }
 
+static int emit_motion_scores(VmafFeatureExtractor *fex,
+                              VmafFeatureCollector *feature_collector,
+                              bool final);
+
 static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
                 unsigned bpc, unsigned w, unsigned h)
 {
@@ -343,12 +348,13 @@ write_score:
     if (err) return err;
 
     if (s->debug) {
-        return vmaf_feature_collector_append_with_dict(feature_collector,
+        err = vmaf_feature_collector_append_with_dict(feature_collector,
                 s->feature_name_dict,
                 "VMAF_integer_feature_motion_score", score, index);
+        if (err) return err;
     }
 
-    return 0;
+    return emit_motion_scores(fex, feature_collector, false);
 }
 
 static int close_fex(VmafFeatureExtractor *fex)
@@ -356,6 +362,142 @@ static int close_fex(VmafFeatureExtractor *fex)
     MotionState *s = fex->priv;
     free(s->y_row);
     return vmaf_dictionary_free(&s->feature_name_dict);
+}
+
+static const char *dict_name(VmafDictionary *dict, const char *name)
+{
+    VmafDictionaryEntry *entry = vmaf_dictionary_get(&dict, name, 0);
+    return entry ? entry->val : name;
+}
+
+/*
+ * Emit motion2/motion3 for every frame whose scores are determinable from
+ * the sad scores collected so far, resuming at s->next_emit.
+ *
+ * motion2[k] depends on sad[k+1] (and on sad[k-1] with the five-frame
+ * window), so while streaming it becomes available one frame after k; the
+ * stamp value used for the leading frames depends on sad[min_idx]. Scores
+ * are appended with if_absent semantics since worker threads each run their
+ * own extractor context against the shared collector. With `final` set
+ * (flush), the sequence is complete and only the remaining tail is finished
+ * off: the last frame's motion2 is its own sad score, and a sequence too
+ * short to reach min_idx stamps zero.
+ */
+static int emit_motion_scores(VmafFeatureExtractor *fex,
+                              VmafFeatureCollector *feature_collector,
+                              bool final)
+{
+    MotionState *s = fex->priv;
+
+    const char *sad_name = dict_name(s->feature_name_dict,
+            "VMAF_integer_feature_motion_sad_score");
+    const char *motion2_name = dict_name(s->feature_name_dict,
+            "VMAF_integer_feature_motion2_score");
+    const char *motion3_name = dict_name(s->feature_name_dict,
+            "VMAF_integer_feature_motion3_score");
+
+    const unsigned stride = s->motion_five_frame_window ? 2 : 1;
+    const unsigned min_idx = s->motion_five_frame_window ? 2 : 1;
+
+    unsigned n = 0;
+    double score;
+    while (!vmaf_feature_collector_get_score(feature_collector, sad_name,
+                                             &score, n))
+        n++;
+    if (!n) return 0;
+
+    double stamp = 0.;
+    bool stamp_ready = final;
+    double sad_at_min_idx;
+    if (!vmaf_feature_collector_get_score(feature_collector, sad_name,
+                                          &sad_at_min_idx, min_idx)) {
+        stamp = MIN(motion_blend(sad_at_min_idx, s->motion_blend_factor,
+                                 s->motion_blend_offset), s->motion_max_val);
+        stamp_ready = true;
+    }
+
+    for (unsigned k = s->next_emit; k < n; k++) {
+        double motion2;
+        const bool have_motion2 =
+            !vmaf_feature_collector_get_score(feature_collector, motion2_name,
+                                              &motion2, k);
+        if (!have_motion2) {
+            if (k < min_idx) {
+                if (!stamp_ready) break;
+                motion2 = 0.;
+            } else {
+                double hi;
+                const bool has_hi =
+                    !vmaf_feature_collector_get_score(feature_collector,
+                                                      sad_name, &hi, k + 1);
+                if (!has_hi) {
+                    if (!final) break; /* depends on a future frame */
+                    if (vmaf_feature_collector_get_score(feature_collector,
+                                                         sad_name, &motion2,
+                                                         k))
+                        break;
+                } else if (k + 1 - stride >= min_idx) {
+                    double lo;
+                    if (vmaf_feature_collector_get_score(feature_collector,
+                                                         sad_name, &lo,
+                                                         k + 1 - stride))
+                        break; /* earlier frame not processed yet */
+                    motion2 = lo < hi ? lo : hi;
+                } else {
+                    motion2 = hi;
+                }
+            }
+            int err = vmaf_feature_collector_append_if_absent(feature_collector,
+                                                              motion2_name,
+                                                              motion2, k);
+            if (err) return err;
+        }
+
+        double existing_motion3;
+        if (!vmaf_feature_collector_get_score(feature_collector, motion3_name,
+                                              &existing_motion3, k)) {
+            s->next_emit = k + 1;
+            continue;
+        }
+
+        double motion3;
+        if (k < min_idx) {
+            if (!stamp_ready) break;
+            motion3 = stamp;
+        } else {
+            const double processed =
+                MIN(motion_blend(motion2, s->motion_blend_factor,
+                                 s->motion_blend_offset), s->motion_max_val);
+            if (!s->motion_moving_average) {
+                motion3 = processed;
+            } else {
+                double prev_processed;
+                if (k == min_idx) {
+                    if (!stamp_ready) break;
+                    prev_processed = stamp;
+                } else {
+                    double prev_motion2;
+                    if (vmaf_feature_collector_get_score(feature_collector,
+                                                         motion2_name,
+                                                         &prev_motion2, k - 1))
+                        break; /* predecessor not emitted yet */
+                    prev_processed =
+                        MIN(motion_blend(prev_motion2, s->motion_blend_factor,
+                                         s->motion_blend_offset),
+                            s->motion_max_val);
+                }
+                motion3 = (processed + prev_processed) / 2.;
+            }
+        }
+
+        int err = vmaf_feature_collector_append_if_absent(feature_collector,
+                                                          motion3_name,
+                                                          motion3, k);
+        if (err) return err;
+        s->next_emit = k + 1;
+    }
+
+    return 0;
 }
 
 static int flush(VmafFeatureExtractor *fex,
@@ -369,84 +511,8 @@ static int flush(VmafFeatureExtractor *fex,
         if (!s->feature_name_dict) return -ENOMEM;
     }
 
-    const VmafDictionaryEntry *sad_entry = vmaf_dictionary_get(
-            &s->feature_name_dict, "VMAF_integer_feature_motion_sad_score", 0);
-    if (!sad_entry) return -EINVAL;
-    const char *sad_name = sad_entry->val;
-
-    unsigned n = 0;
-    double score;
-    while (!vmaf_feature_collector_get_score(feature_collector, sad_name, &score, n))
-        n++;
-    const unsigned stride = s->motion_five_frame_window ? 2 : 1;
-    const unsigned min_idx = s->motion_five_frame_window ? 2 : 1;
-    if (!n) {
-        vmaf_dictionary_free(&s->feature_name_dict);
-        return 1;
-    }
-
-    double stamp_value = 0.;
-    if (n > min_idx) {
-        double sad_at_min_idx;
-        if (!vmaf_feature_collector_get_score(feature_collector, sad_name,
-                                              &sad_at_min_idx, min_idx)) {
-            stamp_value = MIN(motion_blend(sad_at_min_idx,
-                                           s->motion_blend_factor,
-                                           s->motion_blend_offset),
-                              s->motion_max_val);
-        }
-    }
-
-    double prev_processed = 0.;
-    for (unsigned i = 0; i < n; i++) {
-        double sad_i;
-        vmaf_feature_collector_get_score(feature_collector, sad_name, &sad_i, i);
-
-        double motion2;
-
-        if (i < min_idx) {
-            motion2 = 0.;
-        } else {
-            const int lo_idx = (int)i - (int)(stride - 1);
-            const int hi_idx = (int)i + 1;
-            double hi;
-            const bool has_hi = !vmaf_feature_collector_get_score(
-                    feature_collector, sad_name, &hi, hi_idx);
-            if (!has_hi) {
-                motion2 = sad_i;
-            } else if (lo_idx >= (int)min_idx) {
-                double lo;
-                vmaf_feature_collector_get_score(
-                        feature_collector, sad_name, &lo, lo_idx);
-                motion2 = lo < hi ? lo : hi;
-            } else {
-                motion2 = hi;
-            }
-        }
-
-        vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict,
-            "VMAF_integer_feature_motion2_score", motion2, i);
-
-        double motion3;
-        if (i < min_idx) {
-            motion3 = stamp_value;
-            prev_processed = stamp_value;
-        } else {
-            double processed = MIN(motion_blend(motion2,
-                                                s->motion_blend_factor,
-                                                s->motion_blend_offset),
-                                   s->motion_max_val);
-            motion3 = s->motion_moving_average
-                    ? (processed + prev_processed) / 2.0
-                    : processed;
-            prev_processed = processed;
-        }
-
-        vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict,
-            "VMAF_integer_feature_motion3_score", motion3, i);
-    }
+    int err = emit_motion_scores(fex, feature_collector, true);
+    if (err) return err;
 
     vmaf_dictionary_free(&s->feature_name_dict);
     return 1;

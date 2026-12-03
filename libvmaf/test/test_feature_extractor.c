@@ -23,6 +23,8 @@
 #include "dict.h"
 #include "feature/feature_extractor.h"
 #include "feature/feature_collector.h"
+#include "feature/feature_name.h"
+#include "feature/motion_blend_tools.h"
 #include "test.h"
 #include "picture.h"
 #include "libvmaf/picture.h"
@@ -132,6 +134,176 @@ static char *test_feature_extractor_flush()
     vmaf_feature_collector_destroy(vfc);
     vmaf_picture_unref(&ref);
     vmaf_picture_unref(&dist);
+
+    return NULL;
+}
+
+static char *incremental_motion_case(VmafDictionary *opts_dict,
+                                     bool mffw, bool mma,
+                                     double mbf, double mbo)
+{
+    int err = 0;
+    enum { n_frames = 8 };
+    const unsigned min_idx = mffw ? 2 : 1;
+    const unsigned stride = mffw ? 2 : 1;
+
+    VmafFeatureExtractor *fex;
+    fex = vmaf_get_feature_extractor_by_name("motion");
+    mu_assert("problem vmaf_get_feature_extractor_by_name",
+              !strcmp(fex->name, "motion"));
+
+    VmafFeatureExtractorContext *fex_ctx;
+    err = vmaf_feature_extractor_context_create(&fex_ctx, fex, opts_dict);
+    mu_assert("problem during vmaf_feature_extractor_context_create", !err);
+
+    /* feature names carry a suffix when non-default options are used */
+    char *sad_name = vmaf_feature_name_from_options(
+            "VMAF_integer_feature_motion_sad_score", fex->options,
+            fex_ctx->fex->priv);
+    char *motion2_name = vmaf_feature_name_from_options(
+            "VMAF_integer_feature_motion2_score", fex->options,
+            fex_ctx->fex->priv);
+    char *motion3_name = vmaf_feature_name_from_options(
+            "VMAF_integer_feature_motion3_score", fex->options,
+            fex_ctx->fex->priv);
+    mu_assert("problem during vmaf_feature_name_from_options",
+              sad_name && motion2_name && motion3_name);
+
+    VmafPicture pics[n_frames];
+    for (unsigned i = 0; i < n_frames; i++) {
+        err = vmaf_picture_alloc(&pics[i], VMAF_PIX_FMT_YUV420P, 8, 64, 64);
+        mu_assert("problem during vmaf_picture_alloc", !err);
+        uint8_t *data = pics[i].data[0];
+        const ptrdiff_t stride_y = pics[i].stride[0];
+        for (unsigned y = 0; y < 64; y++)
+            for (unsigned x = 0; x < 64; x++)
+                data[y * stride_y + x] = (uint8_t)(i * 37 + x * 13 + y * 7);
+    }
+
+    VmafFeatureCollector *vfc;
+    err = vmaf_feature_collector_init(&vfc);
+    mu_assert("vmaf_feature_collector_init", !err);
+
+    /* motion2[k]/motion3[k] must become available as soon as their temporal
+     * dependencies are met, and no earlier */
+    for (unsigned i = 0; i < n_frames; i++) {
+        if (i > 0)
+            fex_ctx->fex->prev_ref = pics[i - 1];
+        if (i > 1)
+            fex_ctx->fex->prev_prev_ref = pics[i - 2];
+        err = vmaf_feature_extractor_context_extract(fex_ctx, &pics[i], NULL,
+                                                     &pics[i], NULL, i, vfc);
+        mu_assert("problem during vmaf_feature_extractor_context_extract", !err);
+
+        double score;
+        for (unsigned k = 0; k <= i; k++) {
+            const bool expect =
+                (k < min_idx) ? (i >= min_idx) : (k + 1 <= i);
+            err = vmaf_feature_collector_get_score(vfc,
+                    motion2_name, &score, k);
+            mu_assert("motion2 availability does not match its "
+                      "temporal dependency", !err == expect);
+            err = vmaf_feature_collector_get_score(vfc,
+                    motion3_name, &score, k);
+            mu_assert("motion3 availability does not match its "
+                      "temporal dependency", !err == expect);
+        }
+    }
+
+    err = vmaf_feature_extractor_context_flush(fex_ctx, vfc);
+    mu_assert("problem during vmaf_feature_extractor_context_flush", !err);
+
+    /* the incrementally produced scores must match the whole-sequence
+     * computation */
+    double sad[n_frames];
+    for (unsigned i = 0; i < n_frames; i++) {
+        err = vmaf_feature_collector_get_score(vfc,
+                sad_name, &sad[i], i);
+        mu_assert("problem during vmaf_feature_collector_get_score", !err);
+    }
+
+    double stamp = 0.;
+    if (n_frames > min_idx)
+        stamp = MIN(motion_blend(sad[min_idx], mbf, mbo), 10000.);
+
+    double prev_processed = 0.;
+    for (unsigned i = 0; i < n_frames; i++) {
+        double motion2;
+        if (i < min_idx) {
+            motion2 = 0.;
+        } else if (i + 1 >= n_frames) {
+            motion2 = sad[i];
+        } else if (i + 1 - stride >= min_idx) {
+            const double lo = sad[i + 1 - stride];
+            motion2 = lo < sad[i + 1] ? lo : sad[i + 1];
+        } else {
+            motion2 = sad[i + 1];
+        }
+
+        double motion3;
+        if (i < min_idx) {
+            motion3 = stamp;
+            prev_processed = stamp;
+        } else {
+            const double processed = MIN(motion_blend(motion2, mbf, mbo),
+                                         10000.);
+            motion3 = mma ? (processed + prev_processed) / 2. : processed;
+            prev_processed = processed;
+        }
+
+        double score;
+        err = vmaf_feature_collector_get_score(vfc,
+                motion2_name, &score, i);
+        mu_assert("problem during vmaf_feature_collector_get_score", !err);
+        mu_assert("motion2 score does not match whole-sequence computation",
+                  score == motion2);
+        err = vmaf_feature_collector_get_score(vfc,
+                motion3_name, &score, i);
+        mu_assert("problem during vmaf_feature_collector_get_score", !err);
+        mu_assert("motion3 score does not match whole-sequence computation",
+                  score == motion3);
+    }
+
+    err = vmaf_feature_extractor_context_close(fex_ctx);
+    mu_assert("problem during vmaf_feature_extractor_context_close", !err);
+    err = vmaf_feature_extractor_context_destroy(fex_ctx);
+    mu_assert("problem during vmaf_feature_extractor_context_destroy", !err);
+
+    vmaf_feature_collector_destroy(vfc);
+    for (unsigned i = 0; i < n_frames; i++)
+        vmaf_picture_unref(&pics[i]);
+    free(sad_name);
+    free(motion2_name);
+    free(motion3_name);
+
+    return NULL;
+}
+
+static char *test_feature_extractor_incremental_motion()
+{
+    char *msg;
+
+    msg = incremental_motion_case(NULL, false, false, 1.0, 40.0);
+    if (msg) return msg;
+
+    VmafDictionary *opts_dict = NULL;
+    int err = vmaf_dictionary_set(&opts_dict, "motion_five_frame_window",
+                                  "true", 0);
+    mu_assert("problem during vmaf_dictionary_set", !err);
+    err = vmaf_dictionary_set(&opts_dict, "motion_moving_average", "true", 0);
+    mu_assert("problem during vmaf_dictionary_set", !err);
+    err = vmaf_dictionary_set(&opts_dict, "motion_blend_factor", "0.5", 0);
+    mu_assert("problem during vmaf_dictionary_set", !err);
+    err = vmaf_dictionary_set(&opts_dict, "motion_blend_offset", "30", 0);
+    mu_assert("problem during vmaf_dictionary_set", !err);
+    msg = incremental_motion_case(opts_dict, true, true, 0.5, 30.0);
+    if (msg) return msg;
+
+    opts_dict = NULL;
+    err = vmaf_dictionary_set(&opts_dict, "motion_force_zero", "true", 0);
+    mu_assert("problem during vmaf_dictionary_set", !err);
+    msg = incremental_motion_case(opts_dict, false, false, 1.0, 40.0);
+    if (msg) return msg;
 
     return NULL;
 }
@@ -250,6 +422,7 @@ char *run_tests()
     mu_run_test(test_get_feature_extractor_by_name_and_feature_name);
     mu_run_test(test_feature_extractor_context_pool);
     mu_run_test(test_feature_extractor_flush);
+    mu_run_test(test_feature_extractor_incremental_motion);
     mu_run_test(test_feature_extractor_initialization_options);
     mu_run_test(test_adm_view_dist_merge);
     return NULL;

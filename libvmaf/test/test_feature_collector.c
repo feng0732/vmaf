@@ -241,10 +241,51 @@ static char *test_feature_collector_init_append_get_and_destroy()
     return NULL;
 }
 
+static char *test_feature_collector_append_if_absent()
+{
+    int err;
+
+    VmafFeatureCollector *feature_collector;
+    err = vmaf_feature_collector_init(&feature_collector);
+    mu_assert("problem during vmaf_feature_collector_init", !err);
+
+    err = vmaf_feature_collector_append_if_absent(feature_collector,
+                                                  "feature0", 60., 1);
+    mu_assert("problem during vmaf_feature_collector_append_if_absent", !err);
+
+    /* a conflicting re-append must be a no-op, not an overwrite error */
+    err = vmaf_feature_collector_append_if_absent(feature_collector,
+                                                  "feature0", 61., 1);
+    mu_assert("problem during vmaf_feature_collector_append_if_absent", !err);
+
+    double score;
+    err = vmaf_feature_collector_get_score(feature_collector, "feature0",
+                                           &score, 1);
+    mu_assert("problem during vmaf_feature_collector_get_score", !err);
+    mu_assert("append_if_absent overwrote an existing score", score == 60.);
+
+    /* indices not yet written must still be appended */
+    err = vmaf_feature_collector_append_if_absent(feature_collector,
+                                                  "feature0", 62., 2);
+    mu_assert("problem during vmaf_feature_collector_append_if_absent", !err);
+    err = vmaf_feature_collector_get_score(feature_collector, "feature0",
+                                           &score, 2);
+    mu_assert("problem during vmaf_feature_collector_get_score", !err);
+    mu_assert("append_if_absent did not append a new index", score == 62.);
+
+    /* plain append keeps its no-overwrite semantics */
+    err = vmaf_feature_collector_append(feature_collector, "feature0", 63., 1);
+    mu_assert("vmaf_feature_collector_append did not fail on overwrite", err);
+
+    vmaf_feature_collector_destroy(feature_collector);
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_feature_vector_init_append_and_destroy);
     mu_run_test(test_feature_collector_init_append_get_and_destroy);
+    mu_run_test(test_feature_collector_append_if_absent);
     mu_run_test(test_aggregate_vector_init_append_and_destroy);
     mu_run_test(test_model_mount);
     mu_run_test(test_model_unmount);

@@ -67,6 +67,15 @@ int vmaf_feature_collector_append(VmafFeatureCollector *feature_collector,
                                   const char *feature_name, double score,
                                   unsigned index);
 
+/**
+ * Append a score only if no score was written at this index yet. If a score
+ * is already present, this is a no-op and reports success; no metadata
+ * callbacks or model predictions are triggered a second time.
+ */
+int vmaf_feature_collector_append_if_absent(VmafFeatureCollector *feature_collector,
+                                           const char *feature_name, double score,
+                                           unsigned index);
+
 int vmaf_feature_collector_register_metadata(VmafFeatureCollector *feature_collector,
                                              VmafMetadataConfiguration metadata_cfg);
 
