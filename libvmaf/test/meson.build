@@ -10,6 +10,7 @@ test_context = executable('test_context',
     link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
     dependencies:[stdatomic_dependency, cuda_dependency],
 )
+test('test_context', test_context)
 
 test_picture = executable('test_picture',
     ['test.c', 'test_picture.c', '../src/picture.c', '../src/mem.c', '../src/ref.c', '../src/log.c', '../src/thread_pool.c'],

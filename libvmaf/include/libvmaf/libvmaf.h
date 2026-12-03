@@ -256,6 +256,12 @@ int vmaf_feature_score_at_index(VmafContext *vmaf, const char *feature_name,
 /**
  * Pooled VMAF score for a specific interval.
  *
+ * Only frames that actually carry a prediction in the interval participate in
+ * the pool; with frame subsampling enabled (see
+ * VmafConfiguration.n_subsample), frames outside the sampling grid are
+ * ignored, so the pooled min, max, mean and harmonic mean follow the same
+ * sampling semantics as the per-frame scores.
+ *
  * @param vmaf         The VMAF context allocated with `vmaf_init()`.
  *
  * @param model        Opaque model context.
@@ -269,7 +275,8 @@ int vmaf_feature_score_at_index(VmafContext *vmaf, const char *feature_name,
  * @param index_high   High picture index of pooling interval.
  *
  *
- * @return 0 on success, or < 0 (a negative errno code) on error.
+ * @return 0 on success, or < 0 (a negative errno code) on error. Returns
+ *         -EINVAL when the interval contains no frame with a prediction.
  */
 int vmaf_score_pooled(VmafContext *vmaf, VmafModel *model,
                       enum VmafPoolingMethod pool_method, double *score,
@@ -277,6 +284,10 @@ int vmaf_score_pooled(VmafContext *vmaf, VmafModel *model,
 
 /**
  * Pooled VMAF score for a specific interval, using a model collection.
+ *
+ * As with vmaf_score_pooled(), only frames that carry a prediction within the
+ * sampling grid are pooled, and an interval without any predicted frame
+ * returns an error instead of an undefined pooled score.
  *
  * @param vmaf              The VMAF context allocated with `vmaf_init()`.
  *
@@ -302,6 +313,12 @@ int vmaf_score_pooled_model_collection(VmafContext *vmaf,
 /**
  * Pooled feature score for a specific interval.
  *
+ * Pooling only considers frames that carry a written score within the
+ * interval [index_low, index_high]. When frame subsampling is configured
+ * (see VmafConfiguration.n_subsample), frames outside the sampling grid are
+ * ignored, so the min, max, mean and harmonic mean reflect exactly the frames
+ * that were actually scored. Indices without a written score are skipped.
+ *
  * @param vmaf          The VMAF context allocated with `vmaf_init()`.
  *
  * @param feature_name  Name of the feature to fetch.
@@ -315,7 +332,9 @@ int vmaf_score_pooled_model_collection(VmafContext *vmaf,
  * @param index_high    High picture index of pooling interval.
  *
  *
- * @return 0 on success, or < 0 (a negative errno code) on error.
+ * @return 0 on success, or < 0 (a negative errno code) on error. Returns
+ *         -EINVAL when the interval does not contain any frame with a
+ *         written score, in which case no pooled score is produced.
  */
 int vmaf_feature_score_pooled(VmafContext *vmaf, const char *feature_name,
                               enum VmafPoolingMethod pool_method, double *score,

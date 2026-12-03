@@ -1,0 +1,6 @@
+#!/srv/fb2/feng0732/0347-vmaf-1-ece1c05a/workspace/venv/bin/python3
+import sys
+from slugify.__main__ import main
+if __name__ == '__main__':
+    sys.argv[0] = sys.argv[0].removesuffix('.exe')
+    sys.exit(main())

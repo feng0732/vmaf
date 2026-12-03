@@ -1196,22 +1196,48 @@ int vmaf_feature_score_pooled(VmafContext *vmaf, const char *feature_name,
     if (index_low > index_high) return -EINVAL;
     if (!pool_method) return -EINVAL;
 
+    /*
+     * Pool only frames that actually carry a score in the interval. When
+     * subsampling is enabled, non-temporal features (and model predictions)
+     * are written on the sampling grid (index % n_subsample == 0) only, so a
+     * grid index whose score is absent is a frame that did not participate in
+     * scoring and must be skipped rather than treated as an error. This keeps
+     * min/max/mean and harmonic mean on feature scores and model predictions
+     * on the same sampling semantics as the per-frame scores and the output
+     * log.
+     */
     unsigned pic_cnt = 0;
     double min = 0., max = 0., sum = 0., i_sum = 0.;
     for (unsigned i = index_low; i <= index_high; i++) {
         if ((vmaf->cfg.n_subsample > 1) && (i % vmaf->cfg.n_subsample))
             continue;
-        pic_cnt++;
         double s;
         int err = vmaf_feature_score_at_index(vmaf, feature_name, &s, i);
+        if (err == -EINVAL)
+            continue; // no score written at this index: frame not scored
         if (err) return err;
+        if (pic_cnt == 0) {
+            min = s;
+            max = s;
+        } else {
+            if (s < min)
+                min = s;
+            if (s > max)
+                max = s;
+        }
+        pic_cnt++;
         sum += s;
         i_sum += 1. / (s + 1.);
-        if ((i == index_low) || (s < min))
-            min = s;
-        if ((i == index_low) || (s > max))
-            max = s;
     }
+
+    /*
+     * An interval without any valid scored frame cannot be pooled. Report the
+     * condition explicitly instead of dividing by zero or returning stale
+     * initialization values; callers and the output log surface the failure
+     * through the same return code.
+     */
+    if (pic_cnt == 0)
+        return -EINVAL;
 
     switch (pool_method) {
     case VMAF_POOL_METHOD_MEAN:
