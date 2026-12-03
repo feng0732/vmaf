@@ -239,6 +239,14 @@ test_picture_wrap_integration = executable('test_picture_wrap_integration',
 )
 test('test_picture_wrap_integration', test_picture_wrap_integration)
 
+test_thread_consistency = executable('test_thread_consistency',
+    ['test.c', 'test_thread_consistency.c'],
+    include_directories : [libvmaf_inc, test_inc],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies: [thread_lib, math_lib, stdatomic_dependency],
+)
+test('test_thread_consistency', test_thread_consistency)
+
 test('test_picture', test_picture)
 test('test_feature_collector', test_feature_collector)
 test('test_thread_pool', test_thread_pool)
