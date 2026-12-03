@@ -119,7 +119,25 @@ class ExternalProgramCaller(object):
     """
 
     @staticmethod
-    def call_vmafexec_single_feature(feature, yuv_type, ref_path, dis_path, w, h, log_file_path, logger=None, options=None):
+    def _append_color_args(cmd, color_ref, color_dist):
+        """Append per-input colorimetry CLI flags to a list-form vmaf command.
+
+        color_ref/color_dist are either None or dicts with exactly the keys
+        range/primaries/trc/matrix, e.g.
+        {'range': 'full', 'primaries': 'bt709', 'trc': 'bt709', 'matrix': 'bt709'}.
+        The CAMBI 'range' feature option (auto/limited/full) is independent and
+        takes precedence over the range carried by these input color flags.
+        """
+        for suffix, color in (('ref', color_ref), ('dist', color_dist)):
+            if color is None:
+                continue
+            assert set(color) == {'range', 'primaries', 'trc', 'matrix'}, \
+                'color_{} needs exactly range, primaries, trc and matrix'.format(suffix)
+            for attribute, value in color.items():
+                cmd += ['--color_{}_{}'.format(attribute, suffix), str(value)]
+
+    @staticmethod
+    def call_vmafexec_single_feature(feature, yuv_type, ref_path, dis_path, w, h, log_file_path, logger=None, options=None, color_ref=None, color_dist=None):
         options2 = {feature: options.copy() if options is not None else None}
         if options2[feature] is not None and 'disable_avx' in options2[feature]:
             options2['disable_avx'] = options2[feature]['disable_avx']
@@ -134,10 +152,11 @@ class ExternalProgramCaller(object):
             options2['_close_workfile_method'] = options2[feature]['_close_workfile_method']
             del options2[feature]['_close_workfile_method']
         return ExternalProgramCaller.call_vmafexec_multi_features(
-            [feature], yuv_type, ref_path, dis_path, w, h, log_file_path, logger=logger, options=options2)
+            [feature], yuv_type, ref_path, dis_path, w, h, log_file_path, logger=logger, options=options2,
+            color_ref=color_ref, color_dist=color_dist)
 
     @staticmethod
-    def call_vmafexec_multi_features(features, yuv_type, ref_path, dis_path, w, h, log_file_path, logger=None, options=None):
+    def call_vmafexec_multi_features(features, yuv_type, ref_path, dis_path, w, h, log_file_path, logger=None, options=None, color_ref=None, color_dist=None):
 
         # ./libvmaf/build/tools/vmaf
         # --reference python/test/resource/yuv/src01_hrc00_576x324.yuv
@@ -159,6 +178,8 @@ class ExternalProgramCaller(object):
             '--xml',
             '--no_prediction',
         ]
+
+        ExternalProgramCaller._append_color_args(cmd, color_ref, color_dist)
 
         if options is not None and 'disable_avx' in options:
             assert isinstance(options['disable_avx'], bool)

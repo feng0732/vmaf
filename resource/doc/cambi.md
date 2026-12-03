@@ -49,6 +49,46 @@ This will yield the output:
 
 CAMBI supports the same input bit depths as VMAF: 8, 10, 12 and 16. However, the computations in CAMBI will always be performed at the 10-bit level, and the other formats will be converted to 10-bit as a preprocessing step.
 
+## Luma range (limited vs full)
+
+The visibility thresholds (TVI) and the visibility luminance threshold are computed by mapping the 10-bit code values to normalized luma through the signal's luma range and then applying the selected EOTF (`bt1886` or `pq`). CAMBI therefore needs to know whether each input uses **limited** range (10-bit foot/head `64/940`, i.e. `16/235` at 8-bit) or **full** range (`0/1023`, i.e. `0/255` at 8-bit). Using the wrong range stretches or compresses the luma mapping and yields incorrect banding scores for full-range sources.
+
+The range is resolved with the following precedence:
+
+1. The CAMBI feature option `range` set to `limited` or `full` forces the mapping for **both** the reference/source and the distorted/encoded inputs and takes precedence over the input color information.
+2. With the default `range=auto`, CAMBI uses the per-input color range metadata carried by `VmafPicture.color.range`, which on the command line is set with `--color_range_ref` / `--color_range_dist` (the full colorimetry quadruple `--color_range_*`, `--color_primaries_*`, `--color_trc_*`, `--color_matrix_*` must be provided for an input). The source and the encoded video are resolved independently, so a full-range source paired with a limited-range encode (or the reverse) each get the correct mapping.
+3. Inputs without range metadata (e.g. raw YUV passed without color flags, or library callers that never set `VmafPicture.color`) fall back to the historical **limited**-range convention. Consequently, default limited-range inputs — including all pre-existing CAMBI reference scores — are unchanged.
+
+The same resolved range convention drives the TVI tables, the PQ/BT.1886 EOTF calculations and the dumped heatmaps, so heatmap values and PQ results are consistent with the reported CAMBI score.
+
+Examples:
+
+```shell script
+# Full-range raw input: declare the colorimetry (range drives CAMBI's auto mapping)
+libvmaf/build/tools/vmaf \
+    --reference full_range.yuv --distorted full_range.yuv \
+    --width 1920 --height 1080 --pixel_format 420 --bitdepth 10 \
+    --color_range_ref full --color_primaries_ref bt709 \
+    --color_trc_ref bt709 --color_matrix_ref bt709 \
+    --color_range_dist full --color_primaries_dist bt709 \
+    --color_trc_dist bt709 --color_matrix_dist bt709 \
+    --no_prediction --feature cambi --output /dev/stdout
+
+# Equivalent: force the range with the CAMBI feature option (overrides metadata)
+libvmaf/build/tools/vmaf \
+    --reference input.yuv --distorted input.yuv \
+    --width 1920 --height 1080 --pixel_format 420 --bitdepth 10 \
+    --no_prediction --feature cambi=range=full --output /dev/stdout
+
+# PQ transfer function with the same full-range convention
+libvmaf/build/tools/vmaf \
+    --reference input.yuv --distorted input.yuv \
+    --width 1920 --height 1080 --pixel_format 420 --bitdepth 10 \
+    --no_prediction --feature "cambi=cambi_eotf=pq:range=full" --output /dev/stdout
+```
+
+When using the Python library, pass `range` in `optional_dict` (e.g. `CambiFeatureExtractor(..., optional_dict={'range': 'full'})`) or pass per-input colorimetry as `optional_dict={'color_ref': {...}, 'color_dist': {...}}` with the same `range/primaries/trc/matrix` keys used by `ExternalProgramCaller.call_vmafexec`; the latter is forwarded as the `--color_*` CLI flags and is only used by the `auto` policy.
+
 ## Options
 
 The CAMBI feature extractor also supports additional optional parameters as listed below:
@@ -57,6 +97,8 @@ The CAMBI feature extractor also supports additional optional parameters as list
 - `topk` (min: 0, max: 1.0, default: 0.6): Ratio of pixels for the spatial pooling computation
 - `tvi_threshold` (min: 0.0001, max: 1.0, default: 0.019): Visibilty threshold for luminance ΔL < tvi_threshold*L_mean for BT.1886
 - `max_log_contrast` (min: 0, max: 5, default: 2): Maximum contrast in log luma level (2^max_log_contrast) at 10-bits. Default 2 is equivalent to 4 luma levels at 10-bit and 1 luma level at 8-bit. The default is recommended for banding artifacts coming from video compression.
+- `range` (default: `auto`): Luma signal range for the luminance mapping of the visibility thresholds. One of `auto`, `limited`, `full`. `auto` follows each input's color range metadata (`--color_range_ref`/`--color_range_dist`); untagged inputs use `limited` (legacy behavior). `limited`/`full` force the mapping for both inputs and override the input color information. See [Luma range (limited vs full)](#luma-range-limited-vs-full).
+- `cambi_eotf` / `eotf` (default: `bt1886`): EOTF used for the visibility thresholds, one of `bt1886` or `pq`. If both are set, `cambi_eotf` takes precedence. The chosen EOTF and the resolved range are used together for the score and the heatmaps.
 - `full_ref`: optional flag (default: false) to run CAMBI as a full-reference metric, outputting the per-frame difference between the encoded and source images as well as the existing no-reference score.
 - `enc_width` and `enc_height`: Encoding/processing resolution to compute the banding score, useful in cases where scaling was applied to the input prior to the computation of metrics
 - `src_width` and `src_height`: Encoding/processing resolution to compute the banding score on the reference image, only used if `full_ref=true`.

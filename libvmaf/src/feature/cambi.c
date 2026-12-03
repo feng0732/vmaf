@@ -56,6 +56,15 @@
 /* EOTF to use for the visibility threshold calculations. One of ['bt1886', 'pq']. Default: 'bt1886'. */
 #define DEFAULT_CAMBI_EOTF ("bt1886")
 
+/*
+ * Luma range policy for the visibility-threshold luminance mapping.
+ * "auto" follows the per-input color range metadata (VmafPicture.color.range,
+ * set via --color_range_ref/--color_range_dist); untagged inputs fall back to
+ * the historical limited-range convention so default runs keep their scores.
+ * "limited"/"full" force the mapping for every input and override the metadata.
+ */
+#define DEFAULT_CAMBI_RANGE ("auto")
+
 /* CAMBI speed-up for resolutions >=1080p by down-scaling right after the sptial mask */
 #define DEFAULT_CAMBI_HIGH_RES_SPEEDUP (0)
 #define CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_1080p (1920 * 1080)
@@ -97,13 +106,30 @@ typedef struct CambiBuffers {
     uint16_t *c_values_histograms;
     uint16_t *filter_mode_buffer;
     uint16_t *diffs_to_consider;
-    uint16_t *tvi_for_diff;
     uint16_t *derivative_buffer;
     int *diff_weights;
     int *all_diffs;
+} CambiBuffers;
+
+/*
+ * Precomputed visibility-threshold tables for one pixel-range convention.
+ * CAMBI always works on 10-bit code values after preprocessing, so the
+ * VmafLumaRange here is the 10-bit foot/head pair for the chosen range
+ * (limited: 64/940, full: 0/1023). Each input is mapped with the table set
+ * matching its resolved range, so the source and the encoded video each get
+ * the correct luminance mapping. The same tables drive both the CAMBI score
+ * and the dumped heatmaps, and they are built for the selected EOTF
+ * (bt1886 or PQ), so heatmap and PQ results share the range convention.
+ */
+typedef struct CambiRangeTables {
+    enum VmafPixelRange pix_range;
+    VmafLumaRange luma_range;
+    /* tvi_for_diff[d] = get_tvi_for_diff(d+1, ...) + num_diffs (adjusted space) */
+    uint16_t *tvi_for_diff;
+    uint16_t vlt_luma;
     uint16_t v_band_base;
     uint16_t v_band_size;
-} CambiBuffers;
+} CambiRangeTables;
 
 typedef void (*VmafDerivativeCalculator)(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
 typedef void (*VmafFilterMode)(const VmafPicture *image, int width, int height, uint16_t *buffer);
@@ -136,11 +162,17 @@ typedef struct CambiState {
     double tvi_threshold;
     double cambi_max_val;
     double cambi_vis_lum_threshold;
-    uint16_t vlt_luma;
     uint16_t max_log_contrast;
     char *heatmaps_path;
     char *eotf;
     char *cambi_eotf;
+    /* Range policy: "auto" (default), "limited", or "full".
+     * range is the canonical option; cambi_range and pixel_range are accepted
+     * as equivalent alternative names (range takes precedence when several are
+     * set). */
+    char *range;
+    char *cambi_range;
+    char *pixel_range;
     bool full_ref;
     int cambi_high_res_speedup;
 
@@ -152,6 +184,8 @@ typedef struct CambiState {
     VmafComputeDpRow compute_dp_row_callback;
     VmafComputeMaskRow compute_mask_row_callback;
     CambiBuffers buffers;
+    /* Indexed by enum VmafPixelRange (1 = limited, 2 = full). */
+    CambiRangeTables range_tables[VMAF_PIXEL_RANGE_FULL + 1];
     VmafDictionary *feature_name_dict;
 } CambiState;
 
@@ -321,6 +355,38 @@ static const VmafOption options[] = {
         .alias = "ceot",
     },
     {
+        .name = "range",
+        .help = "Luma signal range used for the luminance mapping of the visibility thresholds. "
+                "'auto' (default) follows the per-input color range metadata "
+                "(VmafPicture.color.range, set with --color_range_ref/--color_range_dist); "
+                "inputs without range metadata use 'limited', preserving the historical CAMBI scores. "
+                "'limited' and 'full' force the range for both the source and distorted inputs and "
+                "take precedence over the input color information. Possible values: ['auto', 'limited', 'full'].",
+        .offset = offsetof(CambiState, range),
+        .type = VMAF_OPT_TYPE_STRING,
+        .default_val.s = DEFAULT_CAMBI_RANGE,
+        .flags = VMAF_OPT_FLAG_FEATURE_PARAM,
+    },
+    {
+        .name = "cambi_range",
+        .help = "Alias for the 'range' option. Possible values: ['auto', 'limited', 'full']. "
+                "If both 'range' and 'cambi_range' are set, 'range' takes precedence.",
+        .offset = offsetof(CambiState, cambi_range),
+        .type = VMAF_OPT_TYPE_STRING,
+        .default_val.s = DEFAULT_CAMBI_RANGE,
+        .flags = VMAF_OPT_FLAG_FEATURE_PARAM,
+    },
+    {
+        .name = "pixel_range",
+        .help = "Alias for the 'range' option (named after VmafPixelRange). "
+                "Possible values: ['auto', 'limited', 'full']. "
+                "If several range options are set, the canonical 'range' takes precedence.",
+        .offset = offsetof(CambiState, pixel_range),
+        .type = VMAF_OPT_TYPE_STRING,
+        .default_val.s = DEFAULT_CAMBI_RANGE,
+        .flags = VMAF_OPT_FLAG_FEATURE_PARAM,
+    },
+    {
         .name = "cambi_high_res_speedup",
         .help = "Speed up the processing by downsampling post spatial mask for resolutions >= 1080p. "
                 "Min speed-up resolution possible values: [1080, 1440, 2160, 0]. Default: 0 (not applied)"
@@ -410,6 +476,104 @@ int get_vlt_luma(double visibility_luminance_threshold, VmafLumaRange luma_range
     } else {
         return sample;
     }
+}
+
+/*
+ * Effective range policy string after resolving the accepted option names.
+ * The canonical "range" option wins when it is set to a non-default value;
+ * otherwise the CAMBI-prefixed "cambi_range" and the low-level
+ * "pixel_range" aliases are considered in that order. All fields default to
+ * "auto" when the option is absent.
+ */
+static const char *cambi_effective_range_policy(const CambiState *s) {
+    if (s->range != NULL && strcmp(s->range, "auto") != 0)
+        return s->range;
+    if (s->cambi_range != NULL && strcmp(s->cambi_range, "auto") != 0)
+        return s->cambi_range;
+    if (s->pixel_range != NULL && strcmp(s->pixel_range, "auto") != 0)
+        return s->pixel_range;
+    return DEFAULT_CAMBI_RANGE;
+}
+
+/*
+ * Resolve the pixel-range convention to use for one input picture.
+ *
+ * Precedence (feature option vs. input color information):
+ *   1. An explicit CAMBI range feature option ("range", or its
+ *      "cambi_range"/"pixel_range" aliases) set to "limited" or "full" forces
+ *      the convention for every input and overrides the picture metadata.
+ *   2. With the default policy "auto", the per-input VmafPicture.color.range
+ *      (populated from --color_range_ref/--color_range_dist or by library
+ *      callers) decides the mapping, so the source and the encoded video can
+ *      use different conventions.
+ *   3. When the metadata is absent/unknown (e.g. raw YUV without color flags,
+ *      or callers that never set VmafPicture.color), the historical
+ *      limited-range convention is used. This keeps the default CAMBI score
+ *      identical to older releases for the usual limited-range inputs.
+ */
+static enum VmafPixelRange cambi_resolve_pixel_range(const CambiState *s,
+                                                     const VmafPicture *pic) {
+    const char *policy = cambi_effective_range_policy(s);
+    if (!strcmp(policy, "limited")) return VMAF_PIXEL_RANGE_LIMITED;
+    if (!strcmp(policy, "full")) return VMAF_PIXEL_RANGE_FULL;
+    /* "auto" falls through to the per-input color metadata. */
+
+    if (pic != NULL && pic->color.range == VMAF_COLOR_RANGE_FULL)
+        return VMAF_PIXEL_RANGE_FULL;
+
+    return VMAF_PIXEL_RANGE_LIMITED;
+}
+
+/* Validate the range feature option value(s) at init time. */
+static int cambi_parse_range_policy(const char *range_policy) {
+    if (range_policy == NULL) return -EINVAL;
+    if (!strcmp(range_policy, "auto") ||
+        !strcmp(range_policy, "limited") ||
+        !strcmp(range_policy, "full"))
+        return 0;
+    vmaf_log(VMAF_LOG_LEVEL_ERROR,
+             "cambi: invalid range option '%s': expected one of "
+             "['auto', 'limited', 'full'] (options: range, cambi_range, pixel_range)\n",
+             range_policy);
+    return -EINVAL;
+}
+
+/*
+ * Build the precomputed TVI/VLT tables and the useful-histogram band bounds
+ * for one pixel-range convention. All values are in the internal 10-bit code
+ * space that the preprocessing converts every input to.
+ */
+static int cambi_build_range_tables(CambiRangeTables *tables,
+                                    enum VmafPixelRange pix_range,
+                                    double tvi_threshold,
+                                    double visibility_luminance_threshold,
+                                    int num_diffs, VmafEOTF eotf) {
+    tables->pix_range = pix_range;
+
+    int err = vmaf_luminance_init_luma_range(&tables->luma_range, 10, pix_range);
+    if (err) return err;
+
+    tables->tvi_for_diff =
+        aligned_malloc(ALIGN_CEIL(sizeof(uint16_t)) * num_diffs, 16);
+    if (!tables->tvi_for_diff) return -ENOMEM;
+
+    for (int d = 0; d < num_diffs; d++) {
+        tables->tvi_for_diff[d] =
+            get_tvi_for_diff(d + 1, tvi_threshold, 10, tables->luma_range, eotf);
+        /* shift into the adjusted space used by the c_value gating */
+        tables->tvi_for_diff[d] += (uint16_t)num_diffs;
+    }
+
+    tables->vlt_luma =
+        (uint16_t)get_vlt_luma(visibility_luminance_threshold,
+                               tables->luma_range, eotf);
+
+    int v_lo_signed = (int)tables->vlt_luma - 3 * num_diffs + 1;
+    tables->v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
+    tables->v_band_size =
+        tables->tvi_for_diff[num_diffs - 1] + 1 - tables->v_band_base;
+
+    return 0;
 }
 
 static FORCE_INLINE void adjust_window_size(uint16_t *window_size,
@@ -551,8 +715,7 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 
     set_contrast_arrays(num_diffs, &s->buffers.diffs_to_consider, &s->buffers.diff_weights, &s->buffers.all_diffs);
 
-    VmafLumaRange luma_range;
-    err = vmaf_luminance_init_luma_range(&luma_range, 10, VMAF_PIXEL_RANGE_LIMITED);
+    err = cambi_parse_range_policy(cambi_effective_range_policy(s));
     if (err) return err;
 
     /* use cambi_eotf if it has a non-default value, else use eotf */
@@ -567,15 +730,22 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     err = vmaf_luminance_init_eotf(&eotf, effective_eotf);
     if (err) return err;
 
-    s->buffers.tvi_for_diff = aligned_malloc(ALIGN_CEIL(sizeof(uint16_t)) * num_diffs, 16);
-    if (!s->buffers.tvi_for_diff) return -ENOMEM;
-    for (int d = 0; d < num_diffs; d++) {
-        s->buffers.tvi_for_diff[d] = get_tvi_for_diff(s->buffers.diffs_to_consider[d], s->tvi_threshold, 10, luma_range, eotf);
-        s->buffers.tvi_for_diff[d] += num_diffs;
-    }
-
-    // get the largest luma value below cambi_vis_lum_threshold
-    s->vlt_luma = get_vlt_luma(s->cambi_vis_lum_threshold, luma_range, eotf);
+    /*
+     * Precompute the visibility tables for both range conventions. The
+     * per-input resolver selects the matching set in extract(), so the
+     * reference/source and distorted/encoded pictures are mapped with their
+     * own actual signal range; the same tables are used by the heatmap dump
+     * and by every EOTF (including PQ). Building both is cheap and keeps the
+     * auto policy able to handle inputs with different ranges in one run.
+     */
+    err = cambi_build_range_tables(&s->range_tables[VMAF_PIXEL_RANGE_LIMITED],
+                                   VMAF_PIXEL_RANGE_LIMITED, s->tvi_threshold,
+                                   s->cambi_vis_lum_threshold, num_diffs, eotf);
+    if (err) return err;
+    err = cambi_build_range_tables(&s->range_tables[VMAF_PIXEL_RANGE_FULL],
+                                   VMAF_PIXEL_RANGE_FULL, s->tvi_threshold,
+                                   s->cambi_vis_lum_threshold, num_diffs, eotf);
+    if (err) return err;
 
     s->src_window_size = s->window_size;
     adjust_window_size(&s->window_size, s->enc_width, s->enc_height, (bool) s->cambi_high_res_speedup);
@@ -591,12 +761,14 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     s->buffers.c_values = aligned_malloc(ALIGN_CEIL(alloc_w * sizeof(float)) * alloc_h, 32);
     if (!s->buffers.c_values) return -ENOMEM;
 
-    {
-        int v_lo_signed = (int)s->vlt_luma - 3 * (int)num_diffs + 1;
-        s->buffers.v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-        s->buffers.v_band_size = s->buffers.tvi_for_diff[num_diffs - 1] + 1 - s->buffers.v_band_base;
-    }
-    s->buffers.c_values_histograms = aligned_malloc(ALIGN_CEIL(alloc_w * s->buffers.v_band_size * sizeof(uint16_t)), 32);
+    /*
+     * The sliding histogram is shared by the two range table sets (each
+     * calculate_c_values call resets it for its own band). Size it for the
+     * largest useful band so a full-range input never indexes out of bounds.
+     */
+    uint16_t max_v_band_size = MAX(s->range_tables[VMAF_PIXEL_RANGE_LIMITED].v_band_size,
+                                   s->range_tables[VMAF_PIXEL_RANGE_FULL].v_band_size);
+    s->buffers.c_values_histograms = aligned_malloc(ALIGN_CEIL(alloc_w * max_v_band_size * sizeof(uint16_t)), 32);
     if (!s->buffers.c_values_histograms) return -ENOMEM;
 
     int pad_size = MASK_FILTER_SIZE >> 1;
@@ -1382,6 +1554,14 @@ static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double 
     int err = cambi_preprocessing(pic, &s->pics[0], width, height, s->enc_bitdepth);
     if (err) return err;
 
+    /* Select the luminance mapping for THIS input: the range feature option
+     * overrides the picture color metadata; auto uses the metadata and falls
+     * back to limited for untagged inputs. Source and distorted are resolved
+     * independently, so a full-range source and a limited-range encode (or
+     * the reverse) each get the correct mapping. */
+    enum VmafPixelRange pix_range = cambi_resolve_pixel_range(s, pic);
+    const CambiRangeTables *range_tables = &s->range_tables[pix_range];
+
     bool write_heatmaps = s->heatmaps_path && !is_src;
     double topk;
     /* use the original topk setting if it has a non-default value, else use the cambi_topk one */
@@ -1390,9 +1570,10 @@ static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double 
     } else {
         topk = s->cambi_topk;
     }
-    err = cambi_score(s->pics, window_size, topk, num_diffs, s->buffers.tvi_for_diff, s->vlt_luma,
-                      s->buffers, s->derivative_callback, s->calc_c_values_callback,
-                      s->filter_mode_callback, s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback, score,
+    err = cambi_score(s->pics, window_size, topk, num_diffs, range_tables->tvi_for_diff,
+                      range_tables->vlt_luma, s->buffers, s->derivative_callback,
+                      s->calc_c_values_callback, s->filter_mode_callback,
+                      s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback, score,
                       write_heatmaps, s->heatmaps_files, width, height, frame, (bool) s->cambi_high_res_speedup);
 
     if (err) return err;
@@ -1448,7 +1629,6 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++)
         err |= vmaf_picture_unref(&s->pics[i]);
 
-    aligned_free(s->buffers.tvi_for_diff);
     aligned_free(s->buffers.c_values);
     aligned_free(s->buffers.c_values_histograms);
     aligned_free(s->buffers.mask_dp);
@@ -1457,6 +1637,10 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     aligned_free(s->buffers.diff_weights);
     aligned_free(s->buffers.all_diffs);
     aligned_free(s->buffers.derivative_buffer);
+
+    for (unsigned i = 0; i < VMAF_PIXEL_RANGE_FULL + 1; i++) {
+        aligned_free(s->range_tables[i].tvi_for_diff);
+    }
 
     if (s->heatmaps_path) {
         for (int scale = 0; scale < NUM_SCALES; scale++) {

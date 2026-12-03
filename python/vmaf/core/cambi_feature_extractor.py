@@ -10,7 +10,8 @@ class CambiFeatureExtractor(VmafexecFeatureExtractorMixin, FeatureExtractor):
     # VERSION = "0.5"  # Supporting bitdepth converted encodes
     # VERSION = "0.6"  # Include the feature options as part of the feature name
     # VERSION = "0.7"  # Add visibility luminance threshold
-    VERSION = "0.8"    # Avoid upscaling when encoding resolution is larger than input resolution
+    # VERSION = "0.8"  # Avoid upscaling when encoding resolution is larger than input resolution
+    VERSION = "0.9"    # Support full-range inputs: "range" option (auto/limited/full) and per-input color range metadata
 
     ATOM_FEATURES = ['cambi']
 
@@ -71,9 +72,26 @@ class CambiFeatureExtractor(VmafexecFeatureExtractorMixin, FeatureExtractor):
         optional_dict = self.optional_dict if self.optional_dict is not None else dict()
         optional_dict2 = self.optional_dict2 if self.optional_dict2 is not None else dict()
 
+        options = {**optional_dict, **optional_dict2, **additional_params}
+
+        # Per-input colorimetry (input color information), e.g.
+        # optional_dict={'color_ref': {'range': 'full', 'primaries': 'bt709',
+        #                              'trc': 'bt709', 'matrix': 'bt709'},
+        #                 'color_dist': {...}}. These are forwarded as the
+        # --color_*_ref/--color_*_dist CLI flags and drive CAMBI's "auto"
+        # range resolution. They are not CAMBI feature options. The CAMBI
+        # "range" feature option ('auto'/'limited'/'full', default 'auto')
+        # stays in options and, when set to 'limited' or 'full', takes
+        # precedence over the per-input color range metadata. With no range
+        # information at all, CAMBI falls back to limited range and keeps the
+        # historical scores.
+        color_ref = options.pop('color_ref', None)
+        color_dist = options.pop('color_dist', None)
+
         ExternalProgramCaller.call_vmafexec_single_feature(
             'cambi', yuv_type, ref_path, dis_path, quality_width, quality_height,
-            log_file_path, logger, options={**optional_dict, **optional_dict2, **additional_params})
+            log_file_path, logger, options=options,
+            color_ref=color_ref, color_dist=color_dist)
 
 
 class CambiFullReferenceFeatureExtractor(CambiFeatureExtractor):

@@ -20,6 +20,8 @@
 #include "ref.h"
 #include "feature/cambi.c"
 
+#include <math.h>
+
 #define EPS 0.00001
 
 /* Test support function */
@@ -777,6 +779,238 @@ static char *test_validate_image_hbd()
     return NULL;
 }
 
+/* Full-range support: per-range visibility tables */
+static char *test_cambi_range_tables()
+{
+    VmafEOTF eotf_bt1886;
+    VmafEOTF eotf_pq;
+    mu_assert("init bt1886 eotf", vmaf_luminance_init_eotf(&eotf_bt1886, "bt1886") == 0);
+    mu_assert("init pq eotf", vmaf_luminance_init_eotf(&eotf_pq, "pq") == 0);
+
+    const int num_diffs = 4;
+    CambiRangeTables lim_bt, full_bt, lim_pq, full_pq;
+    mu_assert("build limited bt1886 tables",
+              cambi_build_range_tables(&lim_bt, VMAF_PIXEL_RANGE_LIMITED, 0.019, 0.0,
+                                       num_diffs, eotf_bt1886) == 0);
+    mu_assert("build full bt1886 tables",
+              cambi_build_range_tables(&full_bt, VMAF_PIXEL_RANGE_FULL, 0.019, 0.0,
+                                        num_diffs, eotf_bt1886) == 0);
+    mu_assert("build limited pq tables",
+              cambi_build_range_tables(&lim_pq, VMAF_PIXEL_RANGE_LIMITED, 0.019, 0.0,
+                                       num_diffs, eotf_pq) == 0);
+    mu_assert("build full pq tables",
+              cambi_build_range_tables(&full_pq, VMAF_PIXEL_RANGE_FULL, 0.019, 0.0,
+                                        num_diffs, eotf_pq) == 0);
+
+    /* Limited bt1886 values are the historical golden thresholds. */
+    const int exp_lim_bt[4]  = {178, 305, 432, 559};
+    const int exp_full_bt[4] = {112, 239, 366, 493};
+    const int exp_lim_pq[4]  = {233, 1023, 1023, 1023};
+    const int exp_full_pq[4] = {157, 579, 1023, 1023};
+    for (int d = 0; d < num_diffs; d++) {
+        mu_assert("limited bt1886 raw tvi",
+                  lim_bt.tvi_for_diff[d] - num_diffs == exp_lim_bt[d]);
+        mu_assert("full bt1886 raw tvi",
+                  full_bt.tvi_for_diff[d] - num_diffs == exp_full_bt[d]);
+        mu_assert("limited pq raw tvi",
+                  lim_pq.tvi_for_diff[d] - num_diffs == exp_lim_pq[d]);
+        mu_assert("full pq raw tvi",
+                  full_pq.tvi_for_diff[d] - num_diffs == exp_full_pq[d]);
+    }
+
+    mu_assert("limited 10b foot/head",
+              lim_bt.luma_range.foot == 64 && lim_bt.luma_range.head == 940);
+    mu_assert("full 10b foot/head",
+              full_bt.luma_range.foot == 0 && full_bt.luma_range.head == 1023);
+    mu_assert("limited bt1886 band size", lim_bt.v_band_size == 564);
+    mu_assert("full bt1886 band size", full_bt.v_band_size == 498);
+    mu_assert("vlt defaults to 0 for threshold 0",
+              lim_bt.vlt_luma == 0 && full_bt.vlt_luma == 0 &&
+              lim_pq.vlt_luma == 0 && full_pq.vlt_luma == 0);
+
+    aligned_free(lim_bt.tvi_for_diff);
+    aligned_free(full_bt.tvi_for_diff);
+    aligned_free(lim_pq.tvi_for_diff);
+    aligned_free(full_pq.tvi_for_diff);
+    return NULL;
+}
+
+/* Precedence between the range feature option and input color metadata */
+static char *test_cambi_range_resolution()
+{
+    CambiState s;
+    memset(&s, 0, sizeof(s));
+    VmafPicture pic;
+    memset(&pic, 0, sizeof(pic));
+
+    mu_assert("range policy accepts auto/limited/full",
+              cambi_parse_range_policy("auto") == 0 &&
+              cambi_parse_range_policy("limited") == 0 &&
+              cambi_parse_range_policy("full") == 0);
+    mu_assert("range policy rejects unknown value",
+              cambi_parse_range_policy("bogus") == -EINVAL);
+    mu_assert("range policy rejects NULL",
+              cambi_parse_range_policy(NULL) == -EINVAL);
+
+    s.range = (char *)"auto";
+    pic.color.range = VMAF_COLOR_RANGE_UNKNOWN;
+    mu_assert("auto + untagged input -> limited (legacy default)",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_LIMITED);
+    pic.color.range = VMAF_COLOR_RANGE_LIMITED;
+    mu_assert("auto + limited metadata -> limited",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_LIMITED);
+    pic.color.range = VMAF_COLOR_RANGE_FULL;
+    mu_assert("auto + full metadata -> full",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_FULL);
+    mu_assert("auto + NULL picture -> limited",
+              cambi_resolve_pixel_range(&s, NULL) == VMAF_PIXEL_RANGE_LIMITED);
+
+    s.range = (char *)"limited";
+    pic.color.range = VMAF_COLOR_RANGE_FULL;
+    mu_assert("explicit range=limited overrides full color metadata",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_LIMITED);
+
+    s.range = (char *)"full";
+    pic.color.range = VMAF_COLOR_RANGE_LIMITED;
+    mu_assert("explicit range=full overrides limited color metadata",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_FULL);
+
+    s.range = NULL;
+    pic.color.range = VMAF_COLOR_RANGE_FULL;
+    mu_assert("NULL policy behaves as auto",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_FULL);
+
+    /* Accepted alias option names drive the same resolution. */
+    s.range = (char *)"auto";
+    s.cambi_range = (char *)"full";
+    s.pixel_range = NULL;
+    pic.color.range = VMAF_COLOR_RANGE_LIMITED;
+    mu_assert("cambi_range alias forces full over limited metadata",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_FULL);
+
+    s.cambi_range = (char *)"auto";
+    s.pixel_range = (char *)"limited";
+    pic.color.range = VMAF_COLOR_RANGE_FULL;
+    mu_assert("pixel_range alias forces limited over full metadata",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_LIMITED);
+
+    s.range = (char *)"limited";
+    s.cambi_range = (char *)"full";
+    s.pixel_range = (char *)"full";
+    mu_assert("canonical range option takes precedence over aliases",
+              cambi_resolve_pixel_range(&s, &pic) == VMAF_PIXEL_RANGE_LIMITED);
+
+    return NULL;
+}
+
+/* Drive the real feature extractor on a fine-step banding picture. */
+static int run_cambi_range_e2e(const char *range_opt, enum VmafColorRange color_range,
+                               double *out_score)
+{
+    int err = 0;
+    VmafFeatureExtractor *fex = vmaf_get_feature_extractor_by_name("cambi");
+    if (!fex) return -ENOENT;
+
+    VmafDictionary *opts = NULL;
+    if (range_opt != NULL) {
+        err = vmaf_dictionary_set(&opts, "range", range_opt, 0);
+        if (err) return err;
+    }
+
+    VmafFeatureExtractorContext *ctx = NULL;
+    err = vmaf_feature_extractor_context_create(&ctx, fex, opts);
+    if (err) return err;
+
+    enum { W = 640, H = 360 };
+    VmafPicture pic;
+    err = vmaf_picture_alloc(&pic, VMAF_PIX_FMT_YUV400P, 10, W, H);
+    if (err) {
+        vmaf_feature_extractor_context_destroy(ctx);
+        return err;
+    }
+
+    /* 32 horizontal bands stepping by 4 ten-bit codes across the
+     * limited-vs-full TVI gate region for diff=4 (493 vs 559). */
+    uint16_t *data = pic.data[0];
+    ptrdiff_t stride = pic.stride[0] >> 1;
+    for (int y = 0; y < H; y++) {
+        int k = (y * 32) / H;
+        uint16_t code = (uint16_t)(470 + 4 * k);
+        for (int x = 0; x < W; x++)
+            data[y * stride + x] = code;
+    }
+    pic.color.range = color_range;
+
+    VmafFeatureCollector *vfc = NULL;
+    err = vmaf_feature_collector_init(&vfc);
+    if (err) {
+        vmaf_picture_unref(&pic);
+        vmaf_feature_extractor_context_destroy(ctx);
+        return err;
+    }
+
+    err = vmaf_feature_extractor_context_extract(ctx, &pic, NULL, &pic, NULL, 0, vfc);
+    if (err) {
+        vmaf_feature_collector_destroy(vfc);
+        vmaf_picture_unref(&pic);
+        vmaf_feature_extractor_context_destroy(ctx);
+        return err;
+    }
+
+    /* With no non-default feature option the naming dictionary keeps the
+     * canonical provided-feature name; with "range" set the decorated alias
+     * name (e.g. "cambi_range_full") is used. */
+    const char *key = "Cambi_feature_cambi_score";
+    if (range_opt != NULL)
+        key = (!strcmp(range_opt, "full") ? "cambi_range_full"
+                                          : "cambi_range_limited");
+    err = vmaf_feature_collector_get_score(vfc, key, out_score, 0);
+
+    vmaf_feature_extractor_context_close(ctx);
+    vmaf_feature_collector_destroy(vfc);
+    vmaf_picture_unref(&pic);
+    vmaf_feature_extractor_context_destroy(ctx);
+    return err;
+}
+
+static char *test_cambi_range_end_to_end()
+{
+    double s_full_opt = 0.0, s_lim_opt = 0.0;
+    double s_auto_full = 0.0, s_auto_unknown = 0.0, s_auto_limited = 0.0;
+    double s_option_overrides = 0.0;
+
+    mu_assert("e2e range=full",
+              run_cambi_range_e2e("full", VMAF_COLOR_RANGE_UNKNOWN, &s_full_opt) == 0);
+    mu_assert("e2e range=limited",
+              run_cambi_range_e2e("limited", VMAF_COLOR_RANGE_UNKNOWN, &s_lim_opt) == 0);
+    mu_assert("e2e auto + full metadata",
+              run_cambi_range_e2e(NULL, VMAF_COLOR_RANGE_FULL, &s_auto_full) == 0);
+    mu_assert("e2e auto + unknown metadata",
+              run_cambi_range_e2e(NULL, VMAF_COLOR_RANGE_UNKNOWN, &s_auto_unknown) == 0);
+    mu_assert("e2e auto + limited metadata",
+              run_cambi_range_e2e(NULL, VMAF_COLOR_RANGE_LIMITED, &s_auto_limited) == 0);
+    mu_assert("e2e option limited vs full metadata",
+              run_cambi_range_e2e("limited", VMAF_COLOR_RANGE_FULL, &s_option_overrides) == 0);
+
+    printf("  [cambi range e2e] full_opt=%.6f limited_opt=%.6f "
+           "auto_full=%.6f auto_unknown=%.6f auto_limited=%.6f override=%.6f\n",
+           s_full_opt, s_lim_opt, s_auto_full, s_auto_unknown,
+           s_auto_limited, s_option_overrides);
+
+    mu_assert("full and limited mappings must yield different CAMBI scores",
+              fabs(s_full_opt - s_lim_opt) > 0.5);
+    mu_assert("auto + full metadata matches explicit range=full",
+              s_auto_full == s_full_opt);
+    mu_assert("auto + unknown metadata matches legacy range=limited",
+              s_auto_unknown == s_lim_opt);
+    mu_assert("auto + limited metadata matches range=limited",
+              s_auto_limited == s_lim_opt);
+    mu_assert("explicit range=limited wins over full color metadata",
+              s_option_overrides == s_lim_opt);
+
+    return NULL;
+}
+
 char *run_tests()
 {
     /* Preprocessing functions */
@@ -809,6 +1043,11 @@ char *run_tests()
     mu_run_test(test_set_contrast_arrays);
     mu_run_test(test_tvi_hard_threshold_condition);
     mu_run_test(test_get_vlt_luma);
+
+    /* Full-range input support and range precedence */
+    mu_run_test(test_cambi_range_tables);
+    mu_run_test(test_cambi_range_resolution);
+    mu_run_test(test_cambi_range_end_to_end);
 
     return NULL;
 }
